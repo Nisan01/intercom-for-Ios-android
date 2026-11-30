@@ -12,6 +12,9 @@
 
 <!-- CI & Platform Status Badges (matched to app palette: Obsidian #161920 + Amber #FFB021 + Live #38E085) -->
 <p>
+  <a href="https://github.com/Nisan01/intercom-for-Ios/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Nisan01/intercom-for-Ios?style=for-the-badge&label=Release&labelColor=161920&color=FFB021&logo=github&logoColor=FFB021" alt="Latest GitHub Release" />
+  </a>
   <a href="https://github.com/Nisan01/intercom-for-Ios/actions/workflows/build-ipa.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/Nisan01/intercom-for-Ios/build-ipa.yml?style=for-the-badge&label=iOS%20IPA&labelColor=161920&logo=apple&logoColor=FFB021" alt="iOS IPA Build Status" />
   </a>
@@ -25,16 +28,20 @@
 
 <!-- Primary Action Buttons -->
 <p>
+  <a href="https://github.com/Nisan01/intercom-for-Ios/releases/latest">
+    <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%20DOWNLOAD%20LATEST%20RELEASE-FFB021?style=for-the-badge&logo=github&logoColor=090B0F" alt="Download Latest Release" />
+  </a>
+  &nbsp;
   <a href="https://github.com/Nisan01/intercom-for-Ios/actions/workflows/build-ipa.yml">
-    <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%20GET%20UNSIGNED%20iOS%20IPA-FFB021?style=for-the-badge&logo=apple&logoColor=090B0F" alt="Get Unsigned iOS IPA" />
+    <img src="https://img.shields.io/badge/%E2%9A%99%EF%B8%8F%20%20iOS%20CI%20BUILD-21252E?style=for-the-badge&logo=apple&logoColor=FFB021" alt="iOS CI Build" />
   </a>
   &nbsp;
   <a href="https://github.com/Nisan01/intercom-for-Ios/actions/workflows/build-apk.yml">
-    <img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F%20%20GET%20ANDROID%20APK-38E085?style=for-the-badge&logo=android&logoColor=090B0F" alt="Get Android APK" />
+    <img src="https://img.shields.io/badge/%E2%9A%99%EF%B8%8F%20%20ANDROID%20CI%20BUILD-21252E?style=for-the-badge&logo=android&logoColor=38E085" alt="Android CI Build" />
   </a>
   &nbsp;
   <a href="#-quick-start">
-    <img src="https://img.shields.io/badge/%F0%9F%93%96%20%20QUICK%20START-21252E?style=for-the-badge" alt="Quick Start" />
+    <img src="https://img.shields.io/badge/%F0%9F%93%96%20%20QUICK%20START-161920?style=for-the-badge" alt="Quick Start" />
   </a>
 </p>
 
@@ -152,10 +159,35 @@ flowchart LR
 
 > [!NOTE]
 > **Requirements**
-> - **iOS:** iPhone running **iOS 16.0+**. Building locally requires **macOS + Xcode 15+**, or use GitHub Actions without a Mac.
+> - **iOS:** iPhone running **iOS 16.0+**. Building locally requires **macOS + Xcode 15+**, or download directly from [GitHub Releases](https://github.com/Nisan01/intercom-for-Ios/releases/latest).
 > - **Android:** Device running **Android 8.0+ (API 26)**. Built with **Java 17** & **Gradle 8.7**.
 
-### 🍎 iOS — Unsigned `.ipa`
+### 📦 Direct Download — GitHub Releases *(Recommended)*
+
+Download ready-to-install assets straight from the [**Releases**](https://github.com/Nisan01/intercom-for-Ios/releases/latest) page (e.g. `Intercom v1.0.0`):
+
+| Platform | Asset Name | Install Notes |
+| :---: | :--- | :--- |
+| 🍎 **iOS** | `Intercom-ios-<version>.ipa` | Unsigned `.ipa` — sideload / sign with AltStore, Sideloadly, eSign, or TrollStore |
+| 🤖 **Android** | `Intercom-android-apk-<version>.apk` | Debug `.apk` — install directly on Android (allow *"Install unknown apps"*) |
+
+<details>
+<summary><strong>🚀 Maintainers: How to Publish a New GitHub Release</strong></summary>
+
+Publishing a release automatically builds both `Intercom-ios-<version>.ipa` and `Intercom-android-apk-<version>.apk` and attaches them to a new release titled **`Intercom v<version>`**:
+
+- **Option 1 — Push a version tag:**
+  ```bash
+  git tag v1.0.0
+  git push origin v1.0.0
+  ```
+- **Option 2 — GitHub UI:** Go to **Actions → [Release Intercom](https://github.com/Nisan01/intercom-for-Ios/actions/workflows/release.yml) → Run workflow**, enter a version (e.g. `1.0.0`), and run.
+
+</details>
+
+---
+
+### 🍎 iOS — Build from CI or Mac
 
 An `.ipa` is a standard archive containing `Payload/Intercom.app`. It must be **signed** with your provisioning profile before iOS will install it.
 
@@ -173,11 +205,10 @@ An `.ipa` is a standard archive containing `Payload/Intercom.app`. It must be **
 
 #### Option B — Local Mac CLI
 ```bash
-cd ios
-chmod +x scripts/build_ipa.sh
-./scripts/build_ipa.sh
+chmod +x ios/scripts/build_ipa.sh
+./ios/scripts/build_ipa.sh
 ```
-Outputs **`ios/build/Intercom-unsigned.ipa`** ready for sideloading.
+Outputs **`build/Intercom-unsigned.ipa`** ready for sideloading.
 
     </td>
   </tr>
@@ -282,7 +313,8 @@ type 0x04 (Control):  UTF-8 JSON  e.g. {"t":"channel","c":"Alpha","s":1700000000
 Intercom_proj/
 ├── .github/workflows/
 │   ├── build-ipa.yml              # macOS CI — builds & uploads unsigned .ipa
-│   └── build-apk.yml              # Ubuntu CI — builds & uploads debug .apk
+│   ├── build-apk.yml              # Ubuntu CI — builds & uploads debug .apk
+│   └── release.yml                # Tag / manual CI — builds both & publishes GitHub Release
 ├── ios/
 │   ├── Intercom.xcodeproj/        # Xcode project + shared scheme
 │   ├── project.yml                # Optional XcodeGen spec (iOS 16+, Swift 5)
