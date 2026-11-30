@@ -97,9 +97,9 @@ class MainActivity : Activity() {
 
         nameInput = field("Your name", engine.name)
         root.addView(nameInput, lp(top = 16))
-        nameInput.setOnEditorActionListener { v, _, _ -> engine.setName(v.text.toString()); true }
+        nameInput.setOnEditorActionListener { v, _, _ -> engine.changeName(v.text.toString()); true }
         nameInput.setOnFocusChangeListener { v, focused ->
-            if (!focused) engine.setName((v as EditText).text.toString())
+            if (!focused) engine.changeName((v as EditText).text.toString())
         }
 
         val channelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -119,14 +119,14 @@ class MainActivity : Activity() {
             text = "Follow room channel"
             setTextColor(Color.WHITE)
             isChecked = engine.autoChannel
-            setOnCheckedChangeListener { _, on -> engine.setAutoChannel(on) }
+            setOnCheckedChangeListener { _, on -> engine.changeAutoChannel(on) }
         }
         root.addView(auto, lp(top = 8))
 
         val open = Switch(this).apply {
             text = "Open mic"
             setTextColor(Color.WHITE)
-            setOnCheckedChangeListener { _, on -> engine.setOpenMic(on) }
+            setOnCheckedChangeListener { _, on -> engine.changeOpenMic(on) }
         }
         root.addView(open, lp(top = 4))
 

@@ -144,7 +144,7 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
 
     // ---- user actions ----------------------------------------------------------
 
-    fun setName(raw: String) {
+    fun changeName(raw: String) {
         val value = raw.trim().ifEmpty { Build.MODEL ?: "Android" }.take(40)
         if (value == name) return
         name = value
@@ -166,7 +166,7 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         notifyChange()
     }
 
-    fun setAutoChannel(on: Boolean) {
+    fun changeAutoChannel(on: Boolean) {
         autoChannel = on
         prefs.edit().putBoolean("auto", on).apply()
         if (on) adoptChannelIfNeeded()
@@ -188,7 +188,7 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         notifyChange()
     }
 
-    fun setOpenMic(on: Boolean) {
+    fun changeOpenMic(on: Boolean) {
         openMic = on
         transmitting = false
         notifyChange()
