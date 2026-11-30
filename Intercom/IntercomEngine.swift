@@ -18,6 +18,8 @@ struct PeerInfo: Identifiable {
     let name: String
     let channel: String
     var isTalking: Bool
+    /// 0...1 share of recent hello packets that arrived; 1 for Multipeer links.
+    var quality: Double = 1
 
     var id: String { name }
 
@@ -27,6 +29,54 @@ struct PeerInfo: Identifiable {
             .prefix(2)
             .compactMap { $0.first.map(String.init) }
         return letters.isEmpty ? "?" : letters.joined().uppercased()
+    }
+}
+
+enum SignalLevel {
+    case searching, strong, fair, weak, poor
+}
+
+/// What the big signal indicator shows, derived from the weakest link.
+struct SignalInfo: Equatable {
+    let level: SignalLevel
+
+    static let searching = SignalInfo(level: .searching)
+
+    static func level(for quality: Double) -> SignalLevel {
+        if quality >= 0.8 { return .strong }
+        if quality >= 0.5 { return .fair }
+        if quality >= 0.15 { return .weak }
+        return .poor
+    }
+
+    var bars: Int {
+        switch level {
+        case .searching: return 0
+        case .strong: return 4
+        case .fair: return 3
+        case .weak: return 2
+        case .poor: return 1
+        }
+    }
+
+    var title: String {
+        switch level {
+        case .searching: return "Searching…"
+        case .strong: return "Strong signal"
+        case .fair: return "Fair signal"
+        case .weak: return "Weak signal"
+        case .poor: return "No signal"
+        }
+    }
+
+    var hint: String {
+        switch level {
+        case .searching: return "Looking for nearby devices"
+        case .strong: return "Loud and clear"
+        case .fair: return "Stay close to keep it clear"
+        case .weak: return "Signal low — move closer"
+        case .poor: return "Go closer to the other device"
+        }
     }
 }
 
@@ -51,6 +101,7 @@ final class IntercomEngine: NSObject, ObservableObject {
     @Published private(set) var isTransmitting = false
     @Published private(set) var activeSpeaker: String?
     @Published private(set) var statusText = "Starting…"
+    @Published private(set) var signal = SignalInfo.searching
 
     @Published var mode: IntercomMode = .pushToTalk {
         didSet {
@@ -92,6 +143,11 @@ final class IntercomEngine: NSObject, ObservableObject {
     private let lan = LanTransport()
     /// Peers heard over the UDP transport (e.g. Android). Main thread only.
     private var lanSeen: [String: CFTimeInterval] = [:]
+    /// Arrival times of distinct hello packets per UDP peer, used as a signal gauge.
+    private var helloLog: [String: [CFTimeInterval]] = [:]
+    private var helloLast: [String: Int] = [:]
+    private var helloCounter = 0
+    private var everConnected = false
     private let serviceType = "intercom-audio"
     private let defaults = UserDefaults.standard
     private let talkLock = NSLock()
@@ -218,6 +274,8 @@ final class IntercomEngine: NSObject, ObservableObject {
 
         lan.start(name: name)
         lanSeen.removeAll()
+        helloLog.removeAll()
+        helloLast.removeAll()
 
         peerID = peer
         session = newSession
@@ -477,8 +535,13 @@ final class IntercomEngine: NSObject, ObservableObject {
         case "channel":
             guard let value = object["c"] as? String else { return }
             let since = object["s"] as? Double
+            let helloNumber = object["n"] as? Int
             // `peerChannels`/`peerSince` are read on the main thread, so mutate them there.
             onMain {
+                if let helloNumber, self.helloLast[name] != helloNumber {
+                    self.helloLast[name] = helloNumber
+                    self.helloLog[name, default: []].append(CACurrentMediaTime())
+                }
                 self.peerChannels[name] = value
                 if let since { self.peerSince[name] = since }
                 self.refreshPeers()
@@ -497,6 +560,15 @@ final class IntercomEngine: NSObject, ObservableObject {
 
     // MARK: - Peer bookkeeping
 
+    /// Multipeer links are either connected or not. UDP peers are scored by how many
+    /// of their once-a-second hellos arrived in the last 6 s.
+    private func quality(of name: String, now: CFTimeInterval) -> Double {
+        if isMultipeerName(name) { return 1 }
+        let recent = (helloLog[name] ?? []).filter { now - $0 < 6 }
+        helloLog[name] = recent
+        return min(1, Double(recent.count) / 5.0)
+    }
+
     private func isMultipeerName(_ name: String) -> Bool {
         session?.connectedPeers.contains(where: { $0.displayName == name }) ?? false
     }
@@ -510,14 +582,23 @@ final class IntercomEngine: NSObject, ObservableObject {
 
     private func refreshPeers() {
         let active = activeTalkingNames()
+        let now = CACurrentMediaTime()
         let list = allPeerNames().map { name -> PeerInfo in
             PeerInfo(name: name,
                      channel: peerChannels[name] ?? channel,
-                     isTalking: active.contains(name))
+                     isTalking: active.contains(name),
+                     quality: quality(of: name, now: now))
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
         peers = list
+
+        if let worst = list.map({ $0.quality }).min() {
+            everConnected = true
+            signal = SignalInfo(level: SignalInfo.level(for: worst))
+        } else {
+            signal = everConnected ? SignalInfo(level: .poor) : .searching
+        }
 
         if list.isEmpty {
             setStatus("Searching for devices…")
@@ -570,16 +651,17 @@ final class IntercomEngine: NSObject, ObservableObject {
         // UDP has no connection state: announce ourselves every second and drop
         // peers that have gone quiet for 5 s.
         if tickCount % 4 == 0 {
-            lan.sendControl(["t": "channel", "c": channel, "s": radioStartedAt], discover: true)
-            let stale = lanSeen.filter { now - $0.value > 5 }.keys
-            if !stale.isEmpty {
-                for name in stale {
-                    lanSeen[name] = nil
-                    peerChannels[name] = nil
-                    peerSince[name] = nil
-                }
-                refreshPeers()
+            helloCounter &+= 1
+            lan.sendControl(["t": "channel", "c": channel, "s": radioStartedAt, "n": helloCounter],
+                            discover: true)
+            for name in lanSeen.filter({ now - $0.value > 8 }).keys {
+                lanSeen[name] = nil
+                peerChannels[name] = nil
+                peerSince[name] = nil
+                helloLog[name] = nil
+                helloLast[name] = nil
             }
+            refreshPeers()
         }
         if tickCount % 12 == 0 {
             for peer in discovered {

@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -19,29 +20,87 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 
+enum class SignalLevel { SEARCHING, STRONG, FAIR, WEAK, POOR }
+
+/** What the big signal indicator shows, derived from the weakest link. */
+data class Signal(val level: SignalLevel) {
+    val bars: Int
+        get() = when (level) {
+            SignalLevel.SEARCHING -> 0
+            SignalLevel.STRONG -> 4
+            SignalLevel.FAIR -> 3
+            SignalLevel.WEAK -> 2
+            SignalLevel.POOR -> 1
+        }
+    val title: String
+        get() = when (level) {
+            SignalLevel.SEARCHING -> "Searching…"
+            SignalLevel.STRONG -> "Strong signal"
+            SignalLevel.FAIR -> "Fair signal"
+            SignalLevel.WEAK -> "Weak signal"
+            SignalLevel.POOR -> "No signal"
+        }
+    val hint: String
+        get() = when (level) {
+            SignalLevel.SEARCHING -> "Looking for nearby devices"
+            SignalLevel.STRONG -> "Loud and clear"
+            SignalLevel.FAIR -> "Stay close to keep it clear"
+            SignalLevel.WEAK -> "Signal low — move closer"
+            SignalLevel.POOR -> "Go closer to the other device"
+        }
+
+    companion object {
+        fun levelFor(quality: Double): SignalLevel = when {
+            quality >= 0.8 -> SignalLevel.STRONG
+            quality >= 0.5 -> SignalLevel.FAIR
+            quality >= 0.15 -> SignalLevel.WEAK
+            else -> SignalLevel.POOR
+        }
+    }
+}
+
 /**
- * Android side of the intercom. Speaks the same UDP-broadcast protocol as the iOS
- * app's LanTransport:
+ * Android side of the intercom. Speaks the same UDP protocol as the iOS app's
+ * LanTransport:
  *
  *   0xA1, type, nameLen, name(utf8), body
  *   type 0x03 audio   : hash(2 LE), seq(2 LE), PCM16 16 kHz mono (20 ms = 640 bytes)
- *   type 0x04 control : JSON  {"t":"channel","c":..,"s":..} / {"t":"ptt","on":..}
+ *   type 0x04 control : JSON  {"t":"channel","c":..,"s":..,"n":..} / {"t":"ptt","on":..}
+ *
+ * A broadcast "hello" every second handles discovery; audio and control are sent
+ * unicast to every peer we have heard from.
  */
 class IntercomEngine(private val context: Context, private val onChange: () -> Unit) {
 
-    data class Peer(
+    class Peer(
         val name: String,
-        var channel: String,
-        var since: Double,
-        var lastSeen: Long,
-        var talkingUntil: Long = 0,
+        @Volatile var channel: String,
+        @Volatile var since: Double,
+        @Volatile var lastSeen: Long
+    ) {
+        @Volatile var talkingUntil: Long = 0
         @Volatile var addr: InetAddress? = null
-    )
+        @Volatile var lastHello: Int = -1
+        private val hellos = ArrayList<Long>()
+
+        @Synchronized fun recordHello(n: Int, now: Long) {
+            if (n == lastHello) return
+            lastHello = n
+            hellos.add(now)
+        }
+
+        /** Share of the last 6 s of hellos that arrived (1 per second are sent). */
+        @Synchronized fun quality(now: Long): Double {
+            hellos.removeAll { now - it > 6000 }
+            return minOf(1.0, hellos.size / 5.0)
+        }
+    }
 
     companion object {
         const val PORT = 47474
@@ -76,28 +135,44 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
 
     @Volatile var name: String = prefs.getString("name", null) ?: (Build.MODEL ?: "Android")
         private set
-    @Volatile var channel: String =
-        prefs.getString("channel", null) ?: CHANNELS.random()
+    @Volatile var channel: String = prefs.getString("channel", null) ?: CHANNELS.random()
         private set
     @Volatile var autoChannel: Boolean = prefs.getBoolean("auto", true)
         private set
-    @Volatile var openMic: Boolean = false
+    @Volatile var openMic: Boolean = prefs.getBoolean("openMic", false)
+        private set
+    @Volatile var muted: Boolean = false
+        private set
+    @Volatile var listening: Boolean = prefs.getBoolean("listen", true)
+        private set
+    @Volatile var beep: Boolean = prefs.getBoolean("beep", true)
+        private set
+    @Volatile var volume: Float = prefs.getFloat("volume", 0.9f)
+        private set
     @Volatile var transmitting: Boolean = false
         private set
     @Volatile var status: String = "Starting…"
         private set
     @Volatile var level: Float = 0f
         private set
+    @Volatile var signal: Signal = Signal(SignalLevel.SEARCHING)
+        private set
 
-    private var hash = channelHash(channel)
+    @Volatile private var hash = channelHash(channel)
     @Volatile private var running = false
+    private var everConnected = false
+    private var helloCounter = 0
     private var socket: DatagramSocket? = null
     private var record: AudioRecord? = null
     private var track: AudioTrack? = null
+    private var tone: ToneGenerator? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var previousAudioMode = AudioManager.MODE_NORMAL
+    private var previousVoiceVolume = -1
     private val playQueue = LinkedBlockingQueue<ByteArray>()
     private var seq = 0
+
+    @Volatile private var targets: List<InetAddress> = emptyList()
 
     val peers: List<Peer>
         get() = peerMap.values.sortedBy { it.name.lowercase(Locale.ROOT) }
@@ -119,6 +194,15 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         audio.mode = AudioManager.MODE_IN_COMMUNICATION
         @Suppress("DEPRECATION")
         run { audio.isSpeakerphoneOn = true }
+        // Voice-call volume starts low on most phones; max it so playback is loud.
+        previousVoiceVolume = audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL)
+        audio.setStreamVolume(
+            AudioManager.STREAM_VOICE_CALL,
+            audio.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL),
+            0
+        )
+
+        tone = try { ToneGenerator(AudioManager.STREAM_VOICE_CALL, 60) } catch (_: Exception) { null }
 
         openSocket()
         startPlayback()
@@ -133,11 +217,16 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         try { socket?.close() } catch (_: Exception) {}
         try { record?.stop(); record?.release() } catch (_: Exception) {}
         try { track?.stop(); track?.release() } catch (_: Exception) {}
+        try { tone?.release() } catch (_: Exception) {}
         record = null
         track = null
+        tone = null
         playQueue.clear()
         multicastLock?.let { if (it.isHeld) it.release() }
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (previousVoiceVolume >= 0) {
+            audio.setStreamVolume(AudioManager.STREAM_VOICE_CALL, previousVoiceVolume, 0)
+        }
         audio.mode = previousAudioMode
         @Suppress("DEPRECATION")
         run { audio.isSpeakerphoneOn = false }
@@ -151,6 +240,7 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         name = value
         prefs.edit().putString("name", value).apply()
         sendHello()
+        notifyChange()
     }
 
     fun applyChannel(raw: String, userInitiated: Boolean = true) {
@@ -167,6 +257,13 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         notifyChange()
     }
 
+    fun shuffleChannel() {
+        var next = CHANNELS.random()
+        var tries = 0
+        while (next.equals(channel, true) && tries++ < 8) next = CHANNELS.random()
+        applyChannel(next)
+    }
+
     fun changeAutoChannel(on: Boolean) {
         autoChannel = on
         prefs.edit().putBoolean("auto", on).apply()
@@ -174,24 +271,63 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         notifyChange()
     }
 
-    fun beginTransmit() {
-        if (openMic) return
-        transmitting = true
-        sendControl(JSONObject().put("t", "ptt").put("on", true))
+    fun changeVolume(value: Float) {
+        volume = value.coerceIn(0f, 1f)
+        prefs.edit().putFloat("volume", volume).apply()
+    }
+
+    fun changeListening(on: Boolean) {
+        listening = on
+        if (!on) playQueue.clear()
+        prefs.edit().putBoolean("listen", on).apply()
         notifyChange()
     }
 
-    fun endTransmit() {
-        if (openMic) return
-        transmitting = false
-        sendControl(JSONObject().put("t", "ptt").put("on", false))
-        level = 0f
-        notifyChange()
+    fun changeBeep(on: Boolean) {
+        beep = on
+        prefs.edit().putBoolean("beep", on).apply()
     }
 
     fun changeOpenMic(on: Boolean) {
         openMic = on
         transmitting = false
+        prefs.edit().putBoolean("openMic", on).apply()
+        notifyChange()
+    }
+
+    fun toggleMute() {
+        muted = !muted
+        if (muted) transmitting = false
+        notifyChange()
+    }
+
+    fun beginTransmit() {
+        if (openMic || muted || transmitting) return
+        transmitting = true
+        sendControl(JSONObject().put("t", "ptt").put("on", true))
+        if (beep) beepTone(ToneGenerator.TONE_PROP_BEEP)
+        notifyChange()
+    }
+
+    fun endTransmit() {
+        if (openMic || !transmitting) return
+        transmitting = false
+        level = 0f
+        sendControl(JSONObject().put("t", "ptt").put("on", false))
+        if (beep) beepTone(ToneGenerator.TONE_PROP_ACK)
+        notifyChange()
+    }
+
+    private fun beepTone(kind: Int) {
+        try { tone?.startTone(kind, 60) } catch (_: Exception) {}
+    }
+
+    /** Reopen the socket after a network change. */
+    fun reconnect() {
+        try { socket?.close() } catch (_: Exception) {}
+        openSocket()
+        peerMap.clear()
+        Thread(::receiveLoop, "intercom-rx").start()
         notifyChange()
     }
 
@@ -224,8 +360,6 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         return out.toList()
     }
 
-    @Volatile private var targets: List<InetAddress> = emptyList()
-
     private fun packet(type: Byte, body: ByteArray): ByteArray {
         val nameBytes = name.toByteArray(Charsets.UTF_8).let { if (it.size > 60) it.copyOf(60) else it }
         val buf = ByteBuffer.allocate(3 + nameBytes.size + body.size)
@@ -235,8 +369,7 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
 
     /**
      * Audio and control go unicast to every peer we have heard from (Wi-Fi broadcast
-     * frames are slow and unacknowledged, which made audio choppy). Hellos also
-     * broadcast so peers we have not heard yet can discover us.
+     * frames are slow and unacknowledged). Hellos also broadcast so new peers can find us.
      */
     private fun send(data: ByteArray, discover: Boolean = false) {
         sender.execute {
@@ -254,19 +387,26 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         send(packet(TYPE_CONTROL, obj.toString().toByteArray()), discover)
 
     private fun sendHello() {
-        sendControl(JSONObject().put("t", "channel").put("c", channel).put("s", startedAt), true)
+        helloCounter++
+        sendControl(
+            JSONObject().put("t", "channel").put("c", channel).put("s", startedAt).put("n", helloCounter),
+            true
+        )
     }
 
     private fun receiveLoop() {
         val buf = ByteArray(2048)
+        val mySocket = socket
         while (running) {
             val s = socket ?: break
+            if (s !== mySocket) break
             try {
                 val dp = DatagramPacket(buf, buf.size)
                 s.receive(dp)
                 handle(buf.copyOf(dp.length), dp.address)
             } catch (_: Exception) {
                 if (!running) break
+                if (s.isClosed) break
             }
         }
     }
@@ -290,7 +430,7 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
                 val h = (b[bodyStart].toInt() and 0xFF) or ((b[bodyStart + 1].toInt() and 0xFF) shl 8)
                 if (h != hash) return
                 peer.talkingUntil = now + 700
-                if (playQueue.size < 15) {
+                if (listening && playQueue.size < 15) {
                     playQueue.offer(b.copyOfRange(bodyStart + 4, b.size))
                 }
             }
@@ -303,6 +443,7 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
                     "channel" -> {
                         peer.channel = json.optString("c", peer.channel)
                         peer.since = json.optDouble("s", Double.MAX_VALUE)
+                        if (json.has("n")) peer.recordHello(json.optInt("n"), now)
                         main.post { adoptChannelIfNeeded() }
                     }
                 }
@@ -330,16 +471,25 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
     private fun tickLoop() {
         var n = 0
         while (running) {
+            val now = SystemClock.elapsedRealtime()
             if (n % 4 == 0) {
                 targets = broadcastTargets()
                 sendHello()
-                val now = SystemClock.elapsedRealtime()
-                peerMap.values.removeIf { now - it.lastSeen > 5000 }
+                peerMap.values.removeIf { now - it.lastSeen > 8000 }
             }
             n++
-            val count = peerMap.size
-            status = if (count == 0) "Searching for devices…" else "${count + 1} devices · channel $channel"
-            if (!transmitting && !openMic) level = 0f
+
+            val list = peerMap.values.toList()
+            if (list.isEmpty()) {
+                signal = Signal(if (everConnected) SignalLevel.POOR else SignalLevel.SEARCHING)
+                status = if (everConnected) "Signal lost — go closer" else "Searching for devices…"
+            } else {
+                everConnected = true
+                val worst = list.minOf { it.quality(now) }
+                signal = Signal(Signal.levelFor(worst))
+                status = "${list.size + 1} devices · channel $channel"
+            }
+            if (!(transmitting || openMic) || muted) level = 0f
             notifyChange()
             try { Thread.sleep(250) } catch (_: InterruptedException) { return }
         }
@@ -370,20 +520,33 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
             .setBufferSizeInBytes(maxOf(min, 6400))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+        t.setVolume(1.0f)
         t.play()
         track = t
         Thread({
             while (running) {
                 try {
                     val frame = playQueue.take()
+                    applyGain(frame)
                     t.write(frame, 0, frame.size)
-                } catch (_: InterruptedException) {
-                    return@Thread
                 } catch (_: Exception) {
                     return@Thread
                 }
             }
         }, "intercom-play").start()
+    }
+
+    /** Software boost: Android's voice path is quiet, so scale up to 2.5x with clipping. */
+    private fun applyGain(frame: ByteArray) {
+        val gain = volume * 2.5f
+        if (gain == 1f) return
+        val buf = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
+        var i = 0
+        while (i + 1 < frame.size) {
+            val v = (buf.getShort(i) * gain).toInt().coerceIn(-32768, 32767)
+            buf.putShort(i, v.toShort())
+            i += 2
+        }
     }
 
     private fun startCapture() {
@@ -419,9 +582,9 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
                     read += n
                 }
                 if (read < FRAME_SAMPLES) continue
-                if (!(transmitting || openMic)) continue
+                if (!((transmitting || openMic) && !muted)) continue
 
-                val bytes = ByteBuffer.allocate(FRAME_SAMPLES * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                val bytes = ByteBuffer.allocate(FRAME_SAMPLES * 2).order(ByteOrder.LITTLE_ENDIAN)
                 var peak = 0
                 for (s in shorts) {
                     bytes.putShort(s)
@@ -430,8 +593,9 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
                 }
                 level = minOf(1f, peak / 12000f)
 
+                val h = hash
                 val body = ByteBuffer.allocate(4 + FRAME_SAMPLES * 2)
-                body.put((hash and 0xFF).toByte()).put(((hash shr 8) and 0xFF).toByte())
+                body.put((h and 0xFF).toByte()).put(((h shr 8) and 0xFF).toByte())
                 body.put((seq and 0xFF).toByte()).put(((seq shr 8) and 0xFF).toByte())
                 body.put(bytes.array())
                 seq = (seq + 1) and 0xFFFF

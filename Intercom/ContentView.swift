@@ -25,6 +25,7 @@ struct ContentView: View {
                 background
                 VStack(spacing: 14) {
                     header
+                    signalCard
                     peerStrip
                     Spacer(minLength: 4)
                     talkButton(size: buttonSize)
@@ -102,6 +103,52 @@ struct ContentView: View {
         return engine.activeSpeaker == nil ? Theme.live : Theme.accent
     }
 
+    // MARK: - Signal
+
+    private func signalColor(_ level: SignalLevel) -> Color {
+        switch level {
+        case .searching: return Theme.sub
+        case .strong: return Theme.live
+        case .fair: return Color(red: 0.98, green: 0.82, blue: 0.20)
+        case .weak: return Color(red: 1.00, green: 0.55, blue: 0.15)
+        case .poor: return Theme.danger
+        }
+    }
+
+    private var signalCard: some View {
+        let info = engine.signal
+        let color = signalColor(info.level)
+
+        return HStack(spacing: 16) {
+            HStack(alignment: .bottom, spacing: 5) {
+                ForEach(0..<4, id: \.self) { index in
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(index < info.bars ? color : Theme.panelHi)
+                        .frame(width: 13, height: CGFloat(16 + index * 11))
+                }
+            }
+            .frame(height: 49, alignment: .bottom)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(info.title)
+                    .font(.system(size: 22, weight: .heavy, design: .rounded))
+                    .foregroundStyle(color)
+                Text(info.hint)
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Theme.text.opacity(0.85))
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .stroke(color.opacity(0.45), lineWidth: 1.5))
+        .animation(.easeOut(duration: 0.25), value: info)
+    }
+
     // MARK: - Peers
 
     private var peerStrip: some View {
@@ -157,6 +204,13 @@ struct ContentView: View {
                         .foregroundStyle(peer.isTalking ? Theme.bg : Theme.text)
                 }
                 .frame(width: 22, height: 22)
+                .overlay(alignment: .bottomTrailing) {
+                    Circle()
+                        .fill(signalColor(SignalInfo.level(for: peer.quality)))
+                        .frame(width: 8, height: 8)
+                        .overlay(Circle().stroke(Theme.bg, lineWidth: 1.5))
+                        .offset(x: 2, y: 2)
+                }
 
                 VStack(alignment: .leading, spacing: 0) {
                     Text(peer.name)
