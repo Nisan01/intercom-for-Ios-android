@@ -1,0 +1,36 @@
+# XcodeGen spec — optional.
+# If you ever need to regenerate Intercom.xcodeproj:
+#   brew install xcodegen && xcodegen generate
+name: Intercom
+
+options:
+  bundleIdPrefix: com.infinite
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  Intercom:
+    type: application
+    platform: iOS
+    sources:
+      - path: Intercom
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.infinite.intercom
+        PRODUCT_NAME: Intercom
+        INFOPLIST_FILE: Intercom/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_PREVIEWS: YES

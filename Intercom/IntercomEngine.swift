@@ -1,0 +1,598 @@
+import AVFoundation
+import Combine
+import Foundation
+import MultipeerConnectivity
+import QuartzCore
+import UIKit
+
+enum IntercomMode: String, CaseIterable, Identifiable {
+    case pushToTalk
+    case openMic
+
+    var id: String { rawValue }
+    var title: String { self == .pushToTalk ? "Push to talk" : "Open mic" }
+    var shortTitle: String { self == .pushToTalk ? "PTT" : "OPEN" }
+}
+
+struct PeerInfo: Identifiable {
+    let peerID: MCPeerID
+    let channel: String
+    var isTalking: Bool
+
+    var id: String { peerID.displayName }
+    var name: String { peerID.displayName }
+
+    var initials: String {
+        let letters = name
+            .split(separator: " ")
+            .prefix(2)
+            .compactMap { $0.first.map(String.init) }
+        return letters.isEmpty ? "?" : letters.joined().uppercased()
+    }
+}
+
+/// Owns the radio: MultipeerConnectivity discovery/session, the audio pipeline,
+/// channel routing and the small control protocol.
+///
+/// Wire protocol (all packets start with the 0xA1 magic byte):
+///   0xA1 0x01 <channelHash: UInt16 LE> <sequence: UInt16 LE> <PCM Int16 LE…>
+///   0xA1 0x02 <JSON control message>
+final class IntercomEngine: NSObject, ObservableObject {
+
+    // MARK: - Published state
+
+    @Published private(set) var peers: [PeerInfo] = []
+    @Published private(set) var isTransmitting = false
+    @Published private(set) var inputLevel: Float = 0
+    @Published private(set) var outputLevel: Float = 0
+    @Published private(set) var activeSpeaker: String?
+    @Published private(set) var statusText = "Starting…"
+
+    @Published var mode: IntercomMode = .pushToTalk {
+        didSet {
+            syncCaptureGate()
+            sendControl(["t": "mode", "m": mode.rawValue])
+        }
+    }
+
+    @Published var channel: String = "General"
+
+    @Published var volume: Double = 0.9 {
+        didSet { audio.setOutputVolume(Float(volume)) }
+    }
+
+    @Published var isMuted = false {
+        didSet {
+            syncCaptureGate()
+            sendControl(["t": "mute", "on": isMuted])
+        }
+    }
+
+    @Published var isListening = true {
+        didSet { audio.isPlaybackEnabled = isListening }
+    }
+
+    @Published var beepEnabled = true
+    @Published var displayName: String
+
+    // MARK: - Private state
+
+    private let audio = AudioIO()
+    private let serviceType = "intercom-audio"
+    private let defaults = UserDefaults.standard
+    private let talkLock = NSLock()
+    private let sendQueue = DispatchQueue(label: "intercom.send", qos: .userInteractive)
+
+    private var peerID: MCPeerID?
+    private var session: MCSession?
+    private var advertiser: MCNearbyServiceAdvertiser?
+    private var browser: MCNearbyServiceBrowser?
+
+    private var started = false
+    private var sequence: UInt16 = 0
+    private var channelHash: UInt16 = 0
+
+    private var peerChannels: [String: String] = [:]
+    private var discovered: [MCPeerID] = []
+    private var lastInvite: [String: CFTimeInterval] = [:]
+    private var talkingUntil: [String: CFTimeInterval] = [:]
+    private var ticker: Timer?
+    private var tickCount = 0
+
+    private var lastInputPush: CFTimeInterval = 0
+    private var lastOutputPush: CFTimeInterval = 0
+
+    // MARK: - Init
+
+    override init() {
+        displayName = defaults.string(forKey: "displayName") ?? UIDevice.current.name
+        super.init()
+
+        channel = defaults.string(forKey: "channel") ?? "General"
+        channelHash = IntercomEngine.hash(of: channel)
+        mode = IntercomMode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .pushToTalk
+        beepEnabled = defaults.object(forKey: "beep") as? Bool ?? true
+        isListening = defaults.object(forKey: "listen") as? Bool ?? true
+        volume = defaults.object(forKey: "volume") as? Double ?? 0.9
+
+        audio.onFrame = { [weak self] data in
+            guard let self else { return }
+            self.sendQueue.async {
+                self.sendAudio(data)
+            }
+        }
+        audio.onInputLevel = { [weak self] level in
+            self?.pushInputLevel(level)
+        }
+        audio.onOutputLevel = { [weak self] level in
+            self?.pushOutputLevel(level)
+        }
+        audio.isPlaybackEnabled = isListening
+        audio.setOutputVolume(Float(volume))
+        syncCaptureGate()
+    }
+
+    // MARK: - Lifecycle
+
+    func start() {
+        guard !started else { return }
+        started = true
+
+        do {
+            try audio.start()
+        } catch {
+            setStatus("Audio error: \(error.localizedDescription)")
+        }
+
+        startRadio()
+        startTicker()
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    func restartRadio() {
+        audio.restart()
+        startRadio()
+    }
+
+    private func startRadio() {
+        teardownRadio()
+
+        let name = IntercomEngine.sanitizedPeerName(displayName)
+        let peer = MCPeerID(displayName: name)
+        let newSession = MCSession(peer: peer,
+                                   securityIdentity: nil,
+                                   encryptionPreference: .required)
+        newSession.delegate = self
+
+        let newAdvertiser = MCNearbyServiceAdvertiser(peer: peer,
+                                                      discoveryInfo: ["ch": channel],
+                                                      serviceType: serviceType)
+        newAdvertiser.delegate = self
+        newAdvertiser.startAdvertisingPeer()
+
+        let newBrowser = MCNearbyServiceBrowser(peer: peer, serviceType: serviceType)
+        newBrowser.delegate = self
+        newBrowser.startBrowsingForPeers()
+
+        peerID = peer
+        session = newSession
+        advertiser = newAdvertiser
+        browser = newBrowser
+
+        peerChannels.removeAll()
+        discovered.removeAll()
+        lastInvite.removeAll()
+        tickCount = 0
+        onMain {
+            self.peers = []
+            self.setStatus("Searching for devices…")
+        }
+    }
+
+    private func teardownRadio() {
+        advertiser?.stopAdvertisingPeer()
+        advertiser?.delegate = nil
+        browser?.stopBrowsingForPeers()
+        browser?.delegate = nil
+        session?.disconnect()
+        session?.delegate = nil
+        advertiser = nil
+        browser = nil
+        session = nil
+        peerID = nil
+    }
+
+    // MARK: - Transmit
+
+    func beginTransmit() {
+        guard mode == .pushToTalk, !isMuted else { return }
+        guard !isTransmitting else { return }
+
+        isTransmitting = true
+        syncCaptureGate()
+        sendControl(["t": "ptt", "on": true])
+        if beepEnabled { audio.beep(frequency: 1150, duration: 0.05) }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func endTransmit() {
+        guard isTransmitting else { return }
+
+        isTransmitting = false
+        syncCaptureGate()
+        sendControl(["t": "ptt", "on": false])
+        if beepEnabled { audio.beep(frequency: 820, duration: 0.05) }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func toggleMute() {
+        isMuted.toggle()
+        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+    }
+
+    private func syncCaptureGate() {
+        let ptt = mode == .pushToTalk && isTransmitting
+        let open = mode == .openMic
+        audio.isCaptureEnabled = (ptt || open) && !isMuted
+    }
+
+    // MARK: - Settings
+
+    func applyName(_ raw: String) {
+        let name = IntercomEngine.sanitizedPeerName(raw)
+        guard name != displayName else { return }
+
+        displayName = name
+        defaults.set(name, forKey: "displayName")
+        startRadio()
+    }
+
+    func applyChannel(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var value = trimmed.isEmpty ? "General" : trimmed
+        if value.count > 24 { value = String(value.prefix(24)) }
+        guard value != channel else { return }
+
+        channel = value
+        channelHash = IntercomEngine.hash(of: value)
+        defaults.set(value, forKey: "channel")
+
+        // The advertiser bakes the channel into its discovery info, so recreate it.
+        advertiser?.stopAdvertisingPeer()
+        advertiser?.delegate = nil
+        if let peer = peerID {
+            let newAdvertiser = MCNearbyServiceAdvertiser(peer: peer,
+                                                          discoveryInfo: ["ch": value],
+                                                          serviceType: serviceType)
+            newAdvertiser.delegate = self
+            newAdvertiser.startAdvertisingPeer()
+            advertiser = newAdvertiser
+        }
+
+        sendControl(["t": "channel", "c": value])
+        refreshPeers()
+    }
+
+    func persistMode() {
+        defaults.set(mode.rawValue, forKey: "mode")
+    }
+
+    func persistBeep() {
+        defaults.set(beepEnabled, forKey: "beep")
+    }
+
+    func persistListen() {
+        defaults.set(isListening, forKey: "listen")
+    }
+
+    func persistVolume() {
+        defaults.set(volume, forKey: "volume")
+    }
+
+    // MARK: - Audio plumbing
+
+    private func pushInputLevel(_ level: Float) {
+        let now = CACurrentMediaTime()
+        guard now - lastInputPush > 0.05 else { return }
+        lastInputPush = now
+        onMain { self.inputLevel = level }
+    }
+
+    private func pushOutputLevel(_ level: Float) {
+        let now = CACurrentMediaTime()
+        guard now - lastOutputPush > 0.06 else { return }
+        lastOutputPush = now
+        onMain { self.outputLevel = level }
+    }
+
+    private func sendAudio(_ pcm: Data) {
+        guard let session, !session.connectedPeers.isEmpty else { return }
+
+        let hash = channelHash
+        let seq = sequence
+        sequence = sequence &+ 1
+
+        var packet = Data(capacity: pcm.count + 6)
+        packet.append(0xA1)
+        packet.append(0x01)
+        packet.append(UInt8(hash & 0xFF))
+        packet.append(UInt8((hash >> 8) & 0xFF))
+        packet.append(UInt8(seq & 0xFF))
+        packet.append(UInt8((seq >> 8) & 0xFF))
+        packet.append(pcm)
+
+        try? session.send(packet, toPeers: session.connectedPeers, with: .unreliable)
+    }
+
+    private func sendControl(_ payload: [String: Any]) {
+        guard let session, !session.connectedPeers.isEmpty else { return }
+        guard let json = try? JSONSerialization.data(withJSONObject: payload) else { return }
+
+        var packet = Data(capacity: json.count + 2)
+        packet.append(0xA1)
+        packet.append(0x02)
+        packet.append(json)
+
+        try? session.send(packet, toPeers: session.connectedPeers, with: .reliable)
+    }
+
+    private func handleControl(_ object: [String: Any], from peer: MCPeerID) {
+        let name = peer.displayName
+        guard let type = object["t"] as? String else { return }
+
+        switch type {
+        case "ptt":
+            if object["on"] as? Bool == true { markTalking(name) }
+        case "mute":
+            let muted = object["on"] as? Bool ?? false
+            if !muted { markTalking(name) }
+        case "channel":
+            if let value = object["c"] as? String {
+                peerChannels[name] = value
+                onMain { self.refreshPeers() }
+            }
+        default:
+            break
+        }
+    }
+
+    private func markTalking(_ name: String) {
+        talkLock.lock()
+        talkingUntil[name] = CACurrentMediaTime() + 0.7
+        talkLock.unlock()
+    }
+
+    // MARK: - Peer bookkeeping
+
+    private func refreshPeers() {
+        guard let session else {
+            peers = []
+            return
+        }
+
+        let active = activeTalkingNames()
+        let list = session.connectedPeers.map { peer -> PeerInfo in
+            let name = peer.displayName
+            return PeerInfo(peerID: peer,
+                            channel: peerChannels[name] ?? channel,
+                            isTalking: active.contains(name))
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+
+        peers = list
+
+        if list.isEmpty {
+            setStatus("Searching for devices…")
+        } else {
+            let others = list.count
+            setStatus("\(others + 1) devices · channel \(channel)")
+        }
+    }
+
+    private func activeTalkingNames() -> Set<String> {
+        talkLock.lock()
+        let now = CACurrentMediaTime()
+        let names = Set(talkingUntil.filter { $0.value > now }.keys)
+        talkLock.unlock()
+        return names
+    }
+
+    private func startTicker() {
+        ticker?.invalidate()
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        ticker = timer
+    }
+
+    private func tick() {
+        let active = activeTalkingNames()
+        let speaker = active.sorted().first
+
+        if speaker != activeSpeaker {
+            activeSpeaker = speaker
+        }
+        if !active.isEmpty || peers.contains(where: { $0.isTalking }) {
+            peers = peers.map { peer in
+                var copy = peer
+                copy.isTalking = active.contains(peer.name)
+                return copy
+            }
+        }
+
+        let now = CACurrentMediaTime()
+        if now - lastInputPush > 0.25 { inputLevel = max(0, inputLevel * 0.72) }
+        if now - lastOutputPush > 0.25 { outputLevel = max(0, outputLevel * 0.72) }
+
+        // Discovery only fires "found" once per peer; retry the invite every ~3 s
+        // so a device that was busy (or had its radio off) still gets connected.
+        tickCount &+= 1
+        if tickCount % 12 == 0 {
+            for peer in discovered {
+                inviteIfNeeded(peer)
+            }
+        }
+    }
+
+    private func inviteIfNeeded(_ peer: MCPeerID) {
+        guard let session, let browser else { return }
+        guard session.connectedPeers.count < 8 else { return }
+        guard !session.connectedPeers.contains(where: { $0.displayName == peer.displayName }) else { return }
+        guard shouldInvite(peer) else { return }
+
+        let now = CACurrentMediaTime()
+        if let last = lastInvite[peer.displayName], now - last < 4 { return }
+        lastInvite[peer.displayName] = now
+
+        browser.invitePeer(peer, to: session, withContext: nil, timeout: 20)
+    }
+
+    // MARK: - Thread helpers
+
+    private func onMain(_ block: @escaping () -> Void) {
+        if Thread.isMainThread {
+            block()
+        } else {
+            DispatchQueue.main.async(execute: block)
+        }
+    }
+
+    private func setStatus(_ text: String) {
+        onMain { self.statusText = text }
+    }
+
+    private func shouldInvite(_ other: MCPeerID) -> Bool {
+        let mine = IntercomEngine.sanitizedPeerName(displayName).lowercased()
+        let theirs = other.displayName.lowercased()
+        if mine == theirs { return true }
+        return mine < theirs
+    }
+
+    // MARK: - Utilities
+
+    static func sanitizedPeerName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var value = trimmed.isEmpty ? UIDevice.current.name : trimmed
+        if value.isEmpty { value = "iPhone" }
+        while value.utf8.count > 63 { value.removeLast() }
+        return value
+    }
+
+    static func hash(of value: String) -> UInt16 {
+        var hash: UInt32 = 2166136261
+        for byte in value.lowercased().utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 16777619
+        }
+        return UInt16(truncatingIfNeeded: hash ^ (hash >> 16))
+    }
+}
+
+// MARK: - MCSessionDelegate
+
+extension IntercomEngine: MCSessionDelegate {
+
+    func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
+        guard session === self.session else { return }
+
+        onMain {
+            self.refreshPeers()
+            if state == .connected {
+                self.markTalking(peerID.displayName)
+                self.sendControl(["t": "channel", "c": self.channel])
+            }
+        }
+    }
+
+    func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
+        guard session === self.session, data.count > 2 else { return }
+
+        let start = data.startIndex
+        guard data[start] == 0xA1 else { return }
+
+        switch data[start + 1] {
+        case 0x01:
+            guard data.count > 6 else { return }
+            let hash = UInt16(data[start + 2]) | (UInt16(data[start + 3]) << 8)
+            guard hash == channelHash else { return }
+
+            let payload = Data(data[(start + 6)...])
+            audio.play(payload)
+            markTalking(peerID.displayName)
+
+        case 0x02:
+            let payload = Data(data[(start + 2)...])
+            guard let json = try? JSONSerialization.jsonObject(with: payload),
+                  let object = json as? [String: Any] else { return }
+            handleControl(object, from: peerID)
+
+        default:
+            break
+        }
+    }
+
+    func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
+
+    func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {}
+
+    func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {}
+}
+
+// MARK: - MCNearbyServiceAdvertiserDelegate
+
+extension IntercomEngine: MCNearbyServiceAdvertiserDelegate {
+
+    func advertiser(_ advertiser: MCNearbyServiceAdvertiser,
+                    didReceiveInvitationFromPeer peerID: MCPeerID,
+                    withContext context: Data?,
+                    invitationHandler: @escaping (Bool, MCSession?) -> Void) {
+        guard let session else {
+            invitationHandler(false, nil)
+            return
+        }
+        guard session.connectedPeers.count < 8 else {
+            invitationHandler(false, nil)
+            return
+        }
+        invitationHandler(true, session)
+    }
+
+    func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didNotStartAdvertisingPeer error: Error) {
+        setStatus("Could not advertise: \(error.localizedDescription)")
+    }
+}
+
+// MARK: - MCNearbyServiceBrowserDelegate
+
+extension IntercomEngine: MCNearbyServiceBrowserDelegate {
+
+    func browser(_ browser: MCNearbyServiceBrowser,
+                 foundPeer peerID: MCPeerID,
+                 withDiscoveryInfo info: [String: String]?) {
+        guard peerID.displayName != self.peerID?.displayName else { return }
+        let remoteChannel = info?["ch"]
+
+        onMain {
+            if let remoteChannel {
+                self.peerChannels[peerID.displayName] = remoteChannel
+            }
+            if !self.discovered.contains(where: { $0.displayName == peerID.displayName }) {
+                self.discovered.append(peerID)
+            }
+            self.inviteIfNeeded(peerID)
+        }
+    }
+
+    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
+        onMain {
+            self.discovered.removeAll { $0.displayName == peerID.displayName }
+            self.peerChannels[peerID.displayName] = nil
+            self.refreshPeers()
+        }
+    }
+
+    func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
+        setStatus("Could not browse: \(error.localizedDescription)")
+    }
+}
