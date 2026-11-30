@@ -31,6 +31,13 @@ struct PeerInfo: Identifiable {
     }
 }
 
+/// High-frequency audio levels live in their own observable object so that meter
+/// updates only invalidate the talk button, never the whole screen.
+final class LevelMeter: ObservableObject {
+    @Published var input: Float = 0
+    @Published var output: Float = 0
+}
+
 /// Owns the radio: MultipeerConnectivity discovery/session, the audio pipeline,
 /// channel routing and the small control protocol.
 ///
@@ -43,8 +50,6 @@ final class IntercomEngine: NSObject, ObservableObject {
 
     @Published private(set) var peers: [PeerInfo] = []
     @Published private(set) var isTransmitting = false
-    @Published private(set) var inputLevel: Float = 0
-    @Published private(set) var outputLevel: Float = 0
     @Published private(set) var activeSpeaker: String?
     @Published private(set) var statusText = "Starting…"
 
@@ -81,6 +86,9 @@ final class IntercomEngine: NSObject, ObservableObject {
 
     // MARK: - Private state
 
+    /// Observed only by the talk button so level updates stay cheap.
+    let meter = LevelMeter()
+
     private let audio = AudioIO()
     private let serviceType = "intercom-audio"
     private let defaults = UserDefaults.standard
@@ -112,6 +120,12 @@ final class IntercomEngine: NSObject, ObservableObject {
     private var lastInputPush: CFTimeInterval = 0
     private var lastOutputPush: CFTimeInterval = 0
 
+    // Prepared once and reused: allocating a feedback generator on every tap costs
+    // a few milliseconds on the main thread, which is exactly the delay users feel.
+    private let mediumHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private let lightHaptic = UIImpactFeedbackGenerator(style: .light)
+    private let rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
+
     // MARK: - Init
 
     override init() {
@@ -141,6 +155,10 @@ final class IntercomEngine: NSObject, ObservableObject {
         audio.isPlaybackEnabled = isListening
         audio.setOutputVolume(Float(volume))
         syncCaptureGate()
+
+        mediumHaptic.prepare()
+        lightHaptic.prepare()
+        rigidHaptic.prepare()
     }
 
     // MARK: - Lifecycle
@@ -224,7 +242,8 @@ final class IntercomEngine: NSObject, ObservableObject {
         syncCaptureGate()
         sendControl(["t": "ptt", "on": true])
         if beepEnabled { audio.beep(frequency: 1150, duration: 0.05) }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        mediumHaptic.impactOccurred()
+        mediumHaptic.prepare()
     }
 
     func endTransmit() {
@@ -234,18 +253,26 @@ final class IntercomEngine: NSObject, ObservableObject {
         syncCaptureGate()
         sendControl(["t": "ptt", "on": false])
         if beepEnabled { audio.beep(frequency: 820, duration: 0.05) }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        lightHaptic.impactOccurred()
+        lightHaptic.prepare()
     }
 
     func toggleMute() {
         isMuted.toggle()
-        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        rigidHaptic.impactOccurred()
+        rigidHaptic.prepare()
     }
 
     private func syncCaptureGate() {
         let ptt = mode == .pushToTalk && isTransmitting
         let open = mode == .openMic
         audio.isCaptureEnabled = (ptt || open) && !isMuted
+
+        // Drop the meter to zero as soon as the mic closes so the ring does not
+        // keep animating after the user lets go.
+        if !audio.isCaptureEnabled && meter.input > 0.001 {
+            meter.input = 0
+        }
     }
 
     // MARK: - Settings
@@ -365,18 +392,20 @@ final class IntercomEngine: NSObject, ObservableObject {
 
     // MARK: - Audio plumbing
 
+    /// Meter updates are throttled to ~10 Hz and land in `meter`, an object that only
+    /// the talk button observes. Nothing else on screen is invalidated by audio levels.
     private func pushInputLevel(_ level: Float) {
         let now = CACurrentMediaTime()
-        guard now - lastInputPush > 0.05 else { return }
+        guard now - lastInputPush > 0.09 else { return }
         lastInputPush = now
-        onMain { self.inputLevel = level }
+        onMain { self.meter.input = level }
     }
 
     private func pushOutputLevel(_ level: Float) {
         let now = CACurrentMediaTime()
-        guard now - lastOutputPush > 0.06 else { return }
+        guard now - lastOutputPush > 0.09 else { return }
         lastOutputPush = now
-        onMain { self.outputLevel = level }
+        onMain { self.meter.output = level }
     }
 
     private func sendAudio(_ pcm: Data) {
@@ -398,6 +427,9 @@ final class IntercomEngine: NSObject, ObservableObject {
         try? session.send(packet, toPeers: session.connectedPeers, with: .unreliable)
     }
 
+    /// Encodes on the caller's thread (cheap) and sends off the main thread.
+    /// `MCSession.send` can block for tens of milliseconds while it encrypts and
+    /// queues; doing that inside a touch handler is what made taps feel delayed.
     private func sendControl(_ payload: [String: Any]) {
         guard let session, !session.connectedPeers.isEmpty else { return }
         guard let json = try? JSONSerialization.data(withJSONObject: payload) else { return }
@@ -407,7 +439,11 @@ final class IntercomEngine: NSObject, ObservableObject {
         packet.append(0x02)
         packet.append(json)
 
-        try? session.send(packet, toPeers: session.connectedPeers, with: .reliable)
+        sendQueue.async { [weak self] in
+            guard let self, let current = self.session, current === session else { return }
+            guard !current.connectedPeers.isEmpty else { return }
+            try? current.send(packet, toPeers: current.connectedPeers, with: .reliable)
+        }
     }
 
     private func handleControl(_ object: [String: Any], from peer: MCPeerID) {
@@ -421,15 +457,14 @@ final class IntercomEngine: NSObject, ObservableObject {
             let muted = object["on"] as? Bool ?? false
             if !muted { markTalking(name) }
         case "channel":
-            if let value = object["c"] as? String {
-                peerChannels[name] = value
-                if let since = object["s"] as? Double {
-                    peerSince[name] = since
-                }
-                onMain {
-                    self.refreshPeers()
-                    self.adoptChannelIfNeeded()
-                }
+            guard let value = object["c"] as? String else { return }
+            let since = object["s"] as? Double
+            // `peerChannels`/`peerSince` are read on the main thread, so mutate them there.
+            onMain {
+                self.peerChannels[name] = value
+                if let since { self.peerSince[name] = since }
+                self.refreshPeers()
+                self.adoptChannelIfNeeded()
             }
         default:
             break
@@ -502,8 +537,8 @@ final class IntercomEngine: NSObject, ObservableObject {
         }
 
         let now = CACurrentMediaTime()
-        if now - lastInputPush > 0.25 { inputLevel = max(0, inputLevel * 0.72) }
-        if now - lastOutputPush > 0.25 { outputLevel = max(0, outputLevel * 0.72) }
+        if now - lastInputPush > 0.3 && meter.input > 0.01 { meter.input *= 0.6 }
+        if now - lastOutputPush > 0.3 && meter.output > 0.01 { meter.output *= 0.6 }
 
         // Discovery only fires "found" once per peer; retry the invite every ~3 s
         // so a device that was busy (or had its radio off) still gets connected.

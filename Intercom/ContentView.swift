@@ -201,8 +201,6 @@ struct ContentView: View {
 
     private func talkButton(size: CGFloat) -> some View {
         let live = isLive
-        let level = CGFloat(live ? max(engine.inputLevel, 0.18) : 0.02)
-
         return ZStack {
             Circle()
                 .stroke(Theme.accent.opacity(live ? 0.22 : 0.07), lineWidth: 1)
@@ -212,16 +210,7 @@ struct ContentView: View {
                 .stroke(Theme.accent.opacity(0.12), lineWidth: 1)
                 .frame(width: size * 1.06, height: size * 1.06)
 
-            Circle()
-                .trim(from: 0, to: min(1, level))
-                .stroke(AngularGradient(gradient: Gradient(colors: [Theme.accent.opacity(0.25),
-                                                                    Theme.accent,
-                                                                    Theme.accent.opacity(0.25)]),
-                                        center: .center),
-                        style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .frame(width: size, height: size)
-                .animation(.linear(duration: 0.08), value: level)
+            LevelRing(meter: engine.meter, live: live, size: size)
 
             Circle()
                 .fill(live ? Theme.accent : Theme.panel)
@@ -345,5 +334,26 @@ struct ContentView: View {
 struct ContentView_Previews: PreviewProvider {
     static var previews: some View {
         ContentView().environmentObject(IntercomEngine())
+    }
+}
+
+/// Observes the meter on its own so audio levels only redraw this ring.
+private struct LevelRing: View {
+    @ObservedObject var meter: LevelMeter
+    let live: Bool
+    let size: CGFloat
+
+    var body: some View {
+        let level = CGFloat(live ? max(meter.input, 0.18) : 0.02)
+        Circle()
+            .trim(from: 0, to: min(1, level))
+            .stroke(AngularGradient(gradient: Gradient(colors: [Theme.accent.opacity(0.25),
+                                                                Theme.accent,
+                                                                Theme.accent.opacity(0.25)]),
+                                    center: .center),
+                    style: StrokeStyle(lineWidth: 5, lineCap: .round))
+            .rotationEffect(.degrees(-90))
+            .frame(width: size, height: size)
+            .animation(.linear(duration: 0.08), value: level)
     }
 }

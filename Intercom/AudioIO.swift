@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import QuartzCore
 
 /// Microphone capture + speaker playback for the intercom.
 ///
@@ -34,6 +35,7 @@ final class AudioIO {
     private var running = false
     private var tapInstalled = false
     private var observers: [NSObjectProtocol] = []
+    private var lastRestart: CFTimeInterval = 0
 
     /// Set from the main thread, read from the audio thread.
     var isCaptureEnabled = true
@@ -73,6 +75,7 @@ final class AudioIO {
 
         try buildGraph()
         running = true
+        lastRestart = CACurrentMediaTime()
 
         let token = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
@@ -106,7 +109,14 @@ final class AudioIO {
     }
 
     private func restartSoon() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+        // Route changes arrive in bursts (especially when a call starts or AirPods
+        // connect). Rebuilding the audio graph several times in a row stalls the
+        // main thread, so only honour one restart per couple of seconds.
+        let now = CACurrentMediaTime()
+        guard now - lastRestart > 2.0 else { return }
+        lastRestart = now
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.restart()
         }
     }
