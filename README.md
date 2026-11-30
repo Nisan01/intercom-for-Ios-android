@@ -15,7 +15,7 @@ dependencies, so the packaged IPA lands around **1–2 MB**.
 | --- | --- |
 | Push‑to‑talk | Big hold‑to‑talk button, haptic + roger beep |
 | Open mic | Hands‑free, echo‑cancelled via `.voiceChat` audio session |
-| Channels | Only devices on the same channel hear each other |
+| Channels | Random NATO-style preset on first launch (Alpha, Bravo, Charlie…), quick-pick chips, custom names |
 | Peer discovery | Automatic, no setup, up to 8 devices |
 | Peer list | Live presence + who is talking |
 | Volume / mute / listen | Independent mic mute and speaker mute |
@@ -93,7 +93,9 @@ If you sign manually, the app needs at minimum:
 2. Join that hotspot from the other iPhones (or put everyone on the same Wi‑Fi; or just
    have them nearby with Wi‑Fi + Bluetooth on — MultipeerConnectivity will use AWDL).
 3. Open the app on each device, allow **Microphone** and **Local Network**.
-4. Pick the same **channel** on every device.
+4. Pick the same **channel** on every device — the app starts on a random preset
+   (Alpha, Bravo, Charlie…), so tap the dice or a preset chip in **Settings** to match,
+   or just tap a peer that shows a different channel to jump onto theirs.
 5. Hold the big button to talk (PTT), or switch to **OPEN** for hands‑free.
 
 ### Troubleshooting

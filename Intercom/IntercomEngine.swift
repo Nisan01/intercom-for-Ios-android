@@ -108,7 +108,7 @@ final class IntercomEngine: NSObject, ObservableObject {
         displayName = defaults.string(forKey: "displayName") ?? UIDevice.current.name
         super.init()
 
-        channel = defaults.string(forKey: "channel") ?? "General"
+        channel = defaults.string(forKey: "channel") ?? IntercomEngine.randomChannelName()
         channelHash = IntercomEngine.hash(of: channel)
         mode = IntercomMode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .pushToTalk
         beepEnabled = defaults.object(forKey: "beep") as? Bool ?? true
@@ -271,6 +271,18 @@ final class IntercomEngine: NSObject, ObservableObject {
 
         sendControl(["t": "channel", "c": value])
         refreshPeers()
+    }
+
+    /// Picks a random preset channel (different from the current one when possible).
+    func shuffleChannel() {
+        guard IntercomEngine.channelNames.count > 1 else { return }
+        var next = IntercomEngine.randomChannelName()
+        var attempts = 0
+        while next == channel && attempts < 8 {
+            next = IntercomEngine.randomChannelName()
+            attempts += 1
+        }
+        applyChannel(next)
     }
 
     func persistMode() {
@@ -470,6 +482,19 @@ final class IntercomEngine: NSObject, ObservableObject {
     }
 
     // MARK: - Utilities
+
+    /// Preset channels. A random one is used on first launch; any of them can be
+    /// joined from Settings, and custom names are still allowed.
+    static let channelNames: [String] = [
+        "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+        "India", "Juliet", "Kilo", "Lima", "Mike", "November", "Oscar", "Papa",
+        "Quebec", "Romeo", "Sierra", "Tango", "Uniform", "Victor", "Whiskey",
+        "X-Ray", "Yankee", "Zulu"
+    ]
+
+    static func randomChannelName() -> String {
+        channelNames.randomElement() ?? "Alpha"
+    }
 
     static func sanitizedPeerName(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

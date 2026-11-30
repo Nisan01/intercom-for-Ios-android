@@ -28,11 +28,24 @@ struct SettingsView: View {
 
                         card(title: "CHANNEL",
                              subtitle: "Only devices on the same channel hear each other.") {
-                            HStack(spacing: 8) {
-                                field(text: $channelDraft, placeholder: "General")
-                                actionButton("Join") {
-                                    engine.applyChannel(channelDraft)
-                                    channelDraft = engine.channel
+                            VStack(spacing: 12) {
+                                HStack(spacing: 8) {
+                                    field(text: $channelDraft, placeholder: "Channel name")
+                                    iconButton("dice") {
+                                        engine.shuffleChannel()
+                                        channelDraft = engine.channel
+                                    }
+                                    actionButton("Join") {
+                                        engine.applyChannel(channelDraft)
+                                        channelDraft = engine.channel
+                                    }
+                                }
+
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 8)],
+                                          spacing: 8) {
+                                    ForEach(IntercomEngine.channelNames, id: \.self) { name in
+                                        channelChip(name)
+                                    }
                                 }
                             }
                         }
@@ -163,6 +176,36 @@ struct SettingsView: View {
                 .padding(.horizontal, 16)
                 .frame(height: 42)
                 .background(Theme.accent, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func iconButton(_ systemName: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(Theme.text)
+                .frame(width: 42, height: 42)
+                .background(Theme.panelHi, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func channelChip(_ name: String) -> some View {
+        let selected = engine.channel.caseInsensitiveCompare(name) == .orderedSame
+        return Button {
+            channelDraft = name
+            engine.applyChannel(name)
+        } label: {
+            Text(name)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .foregroundStyle(selected ? Theme.bg : Theme.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .background(selected ? Theme.accent : Theme.panelHi, in: Capsule())
         }
         .buttonStyle(.plain)
     }

@@ -143,26 +143,43 @@ struct ContentView: View {
     }
 
     private func peerChip(_ peer: PeerInfo) -> some View {
-        HStack(spacing: 6) {
-            ZStack {
-                Circle().fill(peer.isTalking ? Theme.live : Theme.panelHi)
-                Text(peer.initials)
-                    .font(.system(size: 9, weight: .bold, design: .rounded))
-                    .foregroundStyle(peer.isTalking ? Theme.bg : Theme.text)
-            }
-            .frame(width: 22, height: 22)
+        let sameChannel = peer.channel.caseInsensitiveCompare(engine.channel) == .orderedSame
 
-            Text(peer.name)
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(Theme.text)
-                .lineLimit(1)
-                .frame(maxWidth: 92)
+        return Button {
+            guard !sameChannel else { return }
+            engine.applyChannel(peer.channel)
+        } label: {
+            HStack(spacing: 6) {
+                ZStack {
+                    Circle().fill(peer.isTalking ? Theme.live : Theme.panelHi)
+                    Text(peer.initials)
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundStyle(peer.isTalking ? Theme.bg : Theme.text)
+                }
+                .frame(width: 22, height: 22)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(peer.name)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                    if !sameChannel {
+                        Text(peer.channel)
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .foregroundStyle(Theme.accent)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: 92, alignment: .leading)
+            }
+            .frame(height: 30)
+            .padding(.leading, 3)
+            .padding(.trailing, 10)
+            .background(Theme.panel, in: Capsule())
+            .overlay(Capsule().stroke(peer.isTalking ? Theme.live.opacity(0.6) : Color.clear, lineWidth: 1))
+            .opacity(sameChannel ? 1 : 0.75)
         }
-        .padding(.leading, 3)
-        .padding(.trailing, 10)
-        .padding(.vertical, 3)
-        .background(Theme.panel, in: Capsule())
-        .overlay(Capsule().stroke(peer.isTalking ? Theme.live.opacity(0.6) : Color.clear, lineWidth: 1))
+        .buttonStyle(.plain)
         .animation(.easeOut(duration: 0.15), value: peer.isTalking)
     }
 
