@@ -15,12 +15,11 @@ enum IntercomMode: String, CaseIterable, Identifiable {
 }
 
 struct PeerInfo: Identifiable {
-    let peerID: MCPeerID
+    let name: String
     let channel: String
     var isTalking: Bool
 
-    var id: String { peerID.displayName }
-    var name: String { peerID.displayName }
+    var id: String { name }
 
     var initials: String {
         let letters = name
@@ -90,6 +89,9 @@ final class IntercomEngine: NSObject, ObservableObject {
     let meter = LevelMeter()
 
     private let audio = AudioIO()
+    private let lan = LanTransport()
+    /// Peers heard over the UDP transport (e.g. Android). Main thread only.
+    private var lanSeen: [String: CFTimeInterval] = [:]
     private let serviceType = "intercom-audio"
     private let defaults = UserDefaults.standard
     private let talkLock = NSLock()
@@ -156,6 +158,17 @@ final class IntercomEngine: NSObject, ObservableObject {
         audio.setOutputVolume(Float(volume))
         syncCaptureGate()
 
+        lan.onAudio = { [weak self] name, hash, pcm in
+            guard let self, hash == self.channelHash, !self.isMultipeerName(name) else { return }
+            self.audio.play(pcm)
+            self.markTalking(name)
+        }
+        lan.onControl = { [weak self] name, object in
+            guard let self else { return }
+            self.onMain { self.lanSeen[name] = CACurrentMediaTime() }
+            self.handleControl(object, from: name)
+        }
+
         mediumHaptic.prepare()
         lightHaptic.prepare()
         rigidHaptic.prepare()
@@ -203,6 +216,9 @@ final class IntercomEngine: NSObject, ObservableObject {
         newBrowser.delegate = self
         newBrowser.startBrowsingForPeers()
 
+        lan.start(name: name)
+        lanSeen.removeAll()
+
         peerID = peer
         session = newSession
         advertiser = newAdvertiser
@@ -220,6 +236,7 @@ final class IntercomEngine: NSObject, ObservableObject {
     }
 
     private func teardownRadio() {
+        lan.stop()
         advertiser?.stopAdvertisingPeer()
         advertiser?.delegate = nil
         browser?.stopBrowsingForPeers()
@@ -330,15 +347,14 @@ final class IntercomEngine: NSObject, ObservableObject {
     /// The oldest device on the network owns the channel; newer devices adopt it.
     /// This is stable because the owner never adopts from a newer peer.
     private func adoptChannelIfNeeded() {
-        guard autoChannel, let session else { return }
+        guard autoChannel else { return }
 
         let myName = IntercomEngine.sanitizedPeerName(displayName)
         var bestName = myName
         var bestSince = radioStartedAt
         var bestChannel = channel
 
-        for peer in session.connectedPeers {
-            let name = peer.displayName
+        for name in allPeerNames() {
             guard let peerChannel = peerChannels[name], !peerChannel.isEmpty else { continue }
 
             let since = peerSince[name] ?? Double.greatestFiniteMagnitude
@@ -409,11 +425,13 @@ final class IntercomEngine: NSObject, ObservableObject {
     }
 
     private func sendAudio(_ pcm: Data) {
-        guard let session, !session.connectedPeers.isEmpty else { return }
-
         let hash = channelHash
         let seq = sequence
         sequence = sequence &+ 1
+
+        lan.sendAudio(hash: hash, sequence: seq, pcm: pcm)
+
+        guard let session, !session.connectedPeers.isEmpty else { return }
 
         var packet = Data(capacity: pcm.count + 6)
         packet.append(0xA1)
@@ -431,6 +449,7 @@ final class IntercomEngine: NSObject, ObservableObject {
     /// `MCSession.send` can block for tens of milliseconds while it encrypts and
     /// queues; doing that inside a touch handler is what made taps feel delayed.
     private func sendControl(_ payload: [String: Any]) {
+        sendQueue.async { [weak self] in self?.lan.sendControl(payload) }
         guard let session, !session.connectedPeers.isEmpty else { return }
         guard let json = try? JSONSerialization.data(withJSONObject: payload) else { return }
 
@@ -446,8 +465,7 @@ final class IntercomEngine: NSObject, ObservableObject {
         }
     }
 
-    private func handleControl(_ object: [String: Any], from peer: MCPeerID) {
-        let name = peer.displayName
+    private func handleControl(_ object: [String: Any], from name: String) {
         guard let type = object["t"] as? String else { return }
 
         switch type {
@@ -479,18 +497,23 @@ final class IntercomEngine: NSObject, ObservableObject {
 
     // MARK: - Peer bookkeeping
 
-    private func refreshPeers() {
-        guard let session else {
-            peers = []
-            return
-        }
+    private func isMultipeerName(_ name: String) -> Bool {
+        session?.connectedPeers.contains(where: { $0.displayName == name }) ?? false
+    }
 
+    /// Everyone we can currently hear: Multipeer peers plus UDP-only peers.
+    private func allPeerNames() -> [String] {
+        let mc = session?.connectedPeers.map { $0.displayName } ?? []
+        let extra = lanSeen.keys.filter { !mc.contains($0) }
+        return mc + extra
+    }
+
+    private func refreshPeers() {
         let active = activeTalkingNames()
-        let list = session.connectedPeers.map { peer -> PeerInfo in
-            let name = peer.displayName
-            return PeerInfo(peerID: peer,
-                            channel: peerChannels[name] ?? channel,
-                            isTalking: active.contains(name))
+        let list = allPeerNames().map { name -> PeerInfo in
+            PeerInfo(name: name,
+                     channel: peerChannels[name] ?? channel,
+                     isTalking: active.contains(name))
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
@@ -543,6 +566,21 @@ final class IntercomEngine: NSObject, ObservableObject {
         // Discovery only fires "found" once per peer; retry the invite every ~3 s
         // so a device that was busy (or had its radio off) still gets connected.
         tickCount &+= 1
+
+        // UDP has no connection state: announce ourselves every second and drop
+        // peers that have gone quiet for 5 s.
+        if tickCount % 4 == 0 {
+            lan.sendControl(["t": "channel", "c": channel, "s": radioStartedAt])
+            let stale = lanSeen.filter { now - $0.value > 5 }.keys
+            if !stale.isEmpty {
+                for name in stale {
+                    lanSeen[name] = nil
+                    peerChannels[name] = nil
+                    peerSince[name] = nil
+                }
+                refreshPeers()
+            }
+        }
         if tickCount % 12 == 0 {
             for peer in discovered {
                 inviteIfNeeded(peer)
@@ -655,7 +693,7 @@ extension IntercomEngine: MCSessionDelegate {
             let payload = Data(data[(start + 2)...])
             guard let json = try? JSONSerialization.jsonObject(with: payload),
                   let object = json as? [String: Any] else { return }
-            handleControl(object, from: peerID)
+            handleControl(object, from: peerID.displayName)
 
         default:
             break
