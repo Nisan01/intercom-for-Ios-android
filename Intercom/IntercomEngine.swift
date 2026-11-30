@@ -72,6 +72,10 @@ final class IntercomEngine: NSObject, ObservableObject {
         didSet { audio.isPlaybackEnabled = isListening }
     }
 
+    /// When true, this device adopts the channel of the earliest device it can see.
+    /// Any manual channel choice turns it off (pins the channel).
+    @Published private(set) var autoChannel = true
+
     @Published var beepEnabled = true
     @Published var displayName: String
 
@@ -92,7 +96,13 @@ final class IntercomEngine: NSObject, ObservableObject {
     private var sequence: UInt16 = 0
     private var channelHash: UInt16 = 0
 
+    /// Whole-second wall-clock time this radio session started. The oldest device on a
+    /// network owns the channel; everyone else follows it. Truncated to whole seconds so
+    /// both sides of a comparison use identical precision (avoids ping-ponging).
+    private let radioStartedAt = Date().timeIntervalSince1970.rounded(.down)
+
     private var peerChannels: [String: String] = [:]
+    private var peerSince: [String: Double] = [:]
     private var discovered: [MCPeerID] = []
     private var lastInvite: [String: CFTimeInterval] = [:]
     private var talkingUntil: [String: CFTimeInterval] = [:]
@@ -113,6 +123,7 @@ final class IntercomEngine: NSObject, ObservableObject {
         mode = IntercomMode(rawValue: defaults.string(forKey: "mode") ?? "") ?? .pushToTalk
         beepEnabled = defaults.object(forKey: "beep") as? Bool ?? true
         isListening = defaults.object(forKey: "listen") as? Bool ?? true
+        autoChannel = defaults.object(forKey: "autoChannel") as? Bool ?? true
         volume = defaults.object(forKey: "volume") as? Double ?? 0.9
 
         audio.onFrame = { [weak self] data in
@@ -165,7 +176,7 @@ final class IntercomEngine: NSObject, ObservableObject {
         newSession.delegate = self
 
         let newAdvertiser = MCNearbyServiceAdvertiser(peer: peer,
-                                                      discoveryInfo: ["ch": channel],
+                                                      discoveryInfo: discoveryInfo,
                                                       serviceType: serviceType)
         newAdvertiser.delegate = self
         newAdvertiser.startAdvertisingPeer()
@@ -180,6 +191,7 @@ final class IntercomEngine: NSObject, ObservableObject {
         browser = newBrowser
 
         peerChannels.removeAll()
+        peerSince.removeAll()
         discovered.removeAll()
         lastInvite.removeAll()
         tickCount = 0
@@ -247,11 +259,18 @@ final class IntercomEngine: NSObject, ObservableObject {
         startRadio()
     }
 
-    func applyChannel(_ raw: String) {
+    func applyChannel(_ raw: String, userInitiated: Bool = true) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var value = trimmed.isEmpty ? "General" : trimmed
         if value.count > 24 { value = String(value.prefix(24)) }
-        guard value != channel else { return }
+
+        // Picking a channel by hand means "stay here", so stop auto-following.
+        if userInitiated && autoChannel {
+            autoChannel = false
+            defaults.set(false, forKey: "autoChannel")
+        }
+
+        guard value.caseInsensitiveCompare(channel) != .orderedSame else { return }
 
         channel = value
         channelHash = IntercomEngine.hash(of: value)
@@ -262,15 +281,58 @@ final class IntercomEngine: NSObject, ObservableObject {
         advertiser?.delegate = nil
         if let peer = peerID {
             let newAdvertiser = MCNearbyServiceAdvertiser(peer: peer,
-                                                          discoveryInfo: ["ch": value],
+                                                          discoveryInfo: discoveryInfo,
                                                           serviceType: serviceType)
             newAdvertiser.delegate = self
             newAdvertiser.startAdvertisingPeer()
             advertiser = newAdvertiser
         }
 
-        sendControl(["t": "channel", "c": value])
+        sendControl(["t": "channel", "c": value, "s": radioStartedAt])
         refreshPeers()
+    }
+
+    /// Turns auto-follow on or off. Turning it on immediately snaps to the room channel.
+    func setAutoChannel(_ on: Bool) {
+        guard autoChannel != on else { return }
+        autoChannel = on
+        defaults.set(on, forKey: "autoChannel")
+        if on { adoptChannelIfNeeded() }
+    }
+
+    /// The oldest device on the network owns the channel; newer devices adopt it.
+    /// This is stable because the owner never adopts from a newer peer.
+    private func adoptChannelIfNeeded() {
+        guard autoChannel, let session else { return }
+
+        let myName = IntercomEngine.sanitizedPeerName(displayName)
+        var bestName = myName
+        var bestSince = radioStartedAt
+        var bestChannel = channel
+
+        for peer in session.connectedPeers {
+            let name = peer.displayName
+            guard let peerChannel = peerChannels[name], !peerChannel.isEmpty else { continue }
+
+            let since = peerSince[name] ?? Double.greatestFiniteMagnitude
+            let isEarlier = since < bestSince
+                || (since == bestSince && name.lowercased() < bestName.lowercased())
+
+            if isEarlier {
+                bestName = name
+                bestSince = since
+                bestChannel = peerChannel
+            }
+        }
+
+        guard bestName.lowercased() != myName.lowercased(),
+              bestChannel.caseInsensitiveCompare(channel) != .orderedSame else { return }
+
+        applyChannel(bestChannel, userInitiated: false)
+    }
+
+    private var discoveryInfo: [String: String] {
+        ["ch": channel, "s": String(Int(radioStartedAt))]
     }
 
     /// Picks a random preset channel (different from the current one when possible).
@@ -361,7 +423,13 @@ final class IntercomEngine: NSObject, ObservableObject {
         case "channel":
             if let value = object["c"] as? String {
                 peerChannels[name] = value
-                onMain { self.refreshPeers() }
+                if let since = object["s"] as? Double {
+                    peerSince[name] = since
+                }
+                onMain {
+                    self.refreshPeers()
+                    self.adoptChannelIfNeeded()
+                }
             }
         default:
             break
@@ -444,6 +512,7 @@ final class IntercomEngine: NSObject, ObservableObject {
             for peer in discovered {
                 inviteIfNeeded(peer)
             }
+            adoptChannelIfNeeded()
         }
     }
 
@@ -525,7 +594,8 @@ extension IntercomEngine: MCSessionDelegate {
             self.refreshPeers()
             if state == .connected {
                 self.markTalking(peerID.displayName)
-                self.sendControl(["t": "channel", "c": self.channel])
+                self.sendControl(["t": "channel", "c": self.channel, "s": self.radioStartedAt])
+                self.adoptChannelIfNeeded()
             }
         }
     }
@@ -597,10 +667,14 @@ extension IntercomEngine: MCNearbyServiceBrowserDelegate {
                  withDiscoveryInfo info: [String: String]?) {
         guard peerID.displayName != self.peerID?.displayName else { return }
         let remoteChannel = info?["ch"]
+        let remoteSince: Double? = info?["s"].flatMap { Double($0) }
 
         onMain {
             if let remoteChannel {
                 self.peerChannels[peerID.displayName] = remoteChannel
+            }
+            if let remoteSince {
+                self.peerSince[peerID.displayName] = remoteSince
             }
             if !self.discovered.contains(where: { $0.displayName == peerID.displayName }) {
                 self.discovered.append(peerID)

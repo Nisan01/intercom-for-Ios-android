@@ -41,6 +41,21 @@ struct SettingsView: View {
                                     }
                                 }
 
+                                Toggle(isOn: Binding(
+                                    get: { engine.autoChannel },
+                                    set: { engine.setAutoChannel($0) }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Follow the room's channel")
+                                            .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(Theme.text)
+                                        Text("The first device sets it; this one joins automatically.")
+                                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                                            .foregroundStyle(Theme.sub)
+                                    }
+                                }
+                                .tint(Theme.accent)
+
                                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 8)],
                                           spacing: 8) {
                                     ForEach(IntercomEngine.channelNames, id: \.self) { name in
@@ -127,6 +142,7 @@ struct SettingsView: View {
         }
         .onChange(of: engine.beepEnabled) { _ in engine.persistBeep() }
         .onChange(of: engine.isListening) { _ in engine.persistListen() }
+        .onChange(of: engine.channel) { value in channelDraft = value }
     }
 
     // MARK: - Components
