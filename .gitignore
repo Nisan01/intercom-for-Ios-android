@@ -17,3 +17,8 @@ xcuserdata/
 # Misc
 *.swp
 .idea/
+
+# Android
+.gradle/
+local.properties
+*.apk

@@ -163,3 +163,16 @@ tools/make-icon.ps1          Regenerates the 1024×1024 app icon
 ## License
 
 Do whatever you want with it.
+
+## Android app (cross-platform testing)
+
+`android/` holds a small Kotlin app that talks to the iOS app. Multipeer is Apple-only,
+so both apps also speak a shared **UDP broadcast** protocol (port 47474) on the local
+network. Put the phones on the same Wi-Fi or hotspot (either phone can host it).
+
+Build the APK without Android Studio: push, then **Actions → Build Android APK**, download
+`Intercom-android-apk`, and install it (enable "install unknown apps"). Or open `android/`
+in Android Studio and run it.
+
+Wire format: `0xA1, type, nameLen, name, body` — type `0x03` audio (`hash LE16, seq LE16,
+PCM16 16 kHz mono, 20 ms frames`), type `0x04` control (JSON; `channel` hello every second).
