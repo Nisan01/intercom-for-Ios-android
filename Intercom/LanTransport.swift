@@ -1,9 +1,14 @@
 import Darwin
 import Foundation
 
-/// Cross-platform transport: plain UDP broadcast on the local network
-/// (Wi-Fi, Personal Hotspot, or an Android hotspot). This is what lets the iOS app
-/// talk to the Android app, since MultipeerConnectivity is Apple-only.
+/// Cross-platform transport over the local network (Wi-Fi, Personal Hotspot, or an
+/// Android hotspot). This is what lets the iOS app talk to the Android app, since
+/// MultipeerConnectivity is Apple-only.
+///
+/// Discovery uses a once-a-second broadcast "hello". Everything else is sent
+/// **unicast** straight to each peer's IP, learned from the packets it sends us:
+/// Wi-Fi broadcast frames go out at the slowest rate with no retries, which made
+/// audio choppy, and `255.255.255.255` on iOS can leave via the wrong interface.
 ///
 /// Datagram layout (shared with the Android app):
 ///   0xA1, type, nameLen, name(utf8), body
@@ -21,6 +26,8 @@ final class LanTransport {
     private var fd: Int32 = -1
     private var header = Data()
     private var ownName = ""
+    private var known: [String: (addr: sockaddr_in, seen: TimeInterval)] = [:]
+    private var broadcasts: [sockaddr_in] = []
     private let lock = NSLock()
 
     func start(name: String) {
@@ -58,6 +65,7 @@ final class LanTransport {
         fd = descriptor
         header = head
         ownName = String(decoding: nameBytes, as: UTF8.self)
+        known.removeAll()
         lock.unlock()
 
         let thread = Thread { [weak self] in self?.receiveLoop(descriptor) }
@@ -84,55 +92,99 @@ final class LanTransport {
         body.append(UInt8(sequence & 0xFF))
         body.append(UInt8(sequence >> 8))
         body.append(pcm)
-        send(type: LanTransport.typeAudio, body: body)
+        send(type: LanTransport.typeAudio, body: body, discover: false)
     }
 
-    func sendControl(_ payload: [String: Any]) {
+    /// `discover` also broadcasts, so devices we have not heard from yet can find us.
+    func sendControl(_ payload: [String: Any], discover: Bool = false) {
         guard let json = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        send(type: LanTransport.typeControl, body: json)
+        send(type: LanTransport.typeControl, body: json, discover: discover)
     }
 
-    private func send(type: UInt8, body: Data) {
+    private func send(type: UInt8, body: Data, discover: Bool) {
+        if discover { refreshBroadcasts() }
+
         lock.lock()
         let descriptor = fd
         var packet = header
+        let now = ProcessInfo.processInfo.systemUptime
+        known = known.filter { now - $0.value.seen < 10 }
+        var targets = known.values.map { $0.addr }
+        if discover || targets.isEmpty { targets += broadcasts }
         lock.unlock()
         guard descriptor >= 0, packet.count > 3 else { return }
 
         packet[1] = type
         packet.append(body)
 
-        var target = sockaddr_in()
-        target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        target.sin_family = sa_family_t(AF_INET)
-        target.sin_port = LanTransport.port.bigEndian
-        target.sin_addr.s_addr = INADDR_BROADCAST
-
         packet.withUnsafeBytes { raw in
-            withUnsafePointer(to: &target) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    _ = sendto(descriptor, raw.baseAddress, packet.count, 0, $0,
-                               socklen_t(MemoryLayout<sockaddr_in>.size))
+            for var target in targets {
+                withUnsafePointer(to: &target) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        _ = sendto(descriptor, raw.baseAddress, packet.count, 0, $0,
+                                   socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
                 }
             }
         }
+    }
+
+    /// Directed broadcast address of every active interface (hotspot bridge, Wi-Fi, ...)
+    /// plus the limited broadcast as a fallback.
+    private func refreshBroadcasts() {
+        var found: [sockaddr_in] = []
+
+        var list: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&list) == 0, let first = list {
+            var cursor: UnsafeMutablePointer<ifaddrs>? = first
+            while let item = cursor {
+                let entry = item.pointee
+                let flags = Int32(entry.ifa_flags)
+                if (flags & IFF_UP) != 0, (flags & IFF_BROADCAST) != 0, (flags & IFF_LOOPBACK) == 0,
+                   let addr = entry.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET),
+                   let dest = entry.ifa_dstaddr {
+                    var target = dest.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    target.sin_port = LanTransport.port.bigEndian
+                    found.append(target)
+                }
+                cursor = entry.ifa_next
+            }
+            freeifaddrs(first)
+        }
+
+        var limited = sockaddr_in()
+        limited.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        limited.sin_family = sa_family_t(AF_INET)
+        limited.sin_port = LanTransport.port.bigEndian
+        limited.sin_addr.s_addr = INADDR_BROADCAST
+        found.append(limited)
+
+        lock.lock()
+        broadcasts = found
+        lock.unlock()
     }
 
     private func receiveLoop(_ descriptor: Int32) {
         var buffer = [UInt8](repeating: 0, count: 2048)
 
         while true {
-            let count = recv(descriptor, &buffer, buffer.count, 0)
+            var from = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let count = withUnsafeMutablePointer(to: &from) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    recvfrom(descriptor, &buffer, buffer.count, 0, $0, &length)
+                }
+            }
             if count < 0 {
                 if errno == EINTR { continue }
                 return
             }
             if count == 0 { return }
-            handle(Array(buffer[0..<count]))
+            handle(Array(buffer[0..<count]), from: from)
         }
     }
 
-    private func handle(_ bytes: [UInt8]) {
+    private func handle(_ bytes: [UInt8], from: sockaddr_in) {
         guard bytes.count > 3, bytes[0] == 0xA1 else { return }
         let nameLength = Int(bytes[2])
         let bodyStart = 3 + nameLength
@@ -143,6 +195,13 @@ final class LanTransport {
         let mine = ownName
         lock.unlock()
         guard !name.isEmpty, name != mine else { return }
+
+        // Remember where this peer lives so we can answer it directly.
+        var address = from
+        address.sin_port = LanTransport.port.bigEndian
+        lock.lock()
+        known[name] = (address, ProcessInfo.processInfo.systemUptime)
+        lock.unlock()
 
         switch bytes[1] {
         case LanTransport.typeAudio:

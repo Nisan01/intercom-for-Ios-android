@@ -39,7 +39,8 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         var channel: String,
         var since: Double,
         var lastSeen: Long,
-        var talkingUntil: Long = 0
+        var talkingUntil: Long = 0,
+        @Volatile var addr: InetAddress? = null
     )
 
     companion object {
@@ -232,19 +233,28 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         return buf.array()
     }
 
-    private fun send(data: ByteArray) {
+    /**
+     * Audio and control go unicast to every peer we have heard from (Wi-Fi broadcast
+     * frames are slow and unacknowledged, which made audio choppy). Hellos also
+     * broadcast so peers we have not heard yet can discover us.
+     */
+    private fun send(data: ByteArray, discover: Boolean = false) {
         sender.execute {
             val s = socket ?: return@execute
-            for (addr in targets) {
+            val dests = LinkedHashSet<InetAddress>()
+            for (p in peerMap.values) p.addr?.let { dests.add(it) }
+            if (discover || dests.isEmpty()) dests.addAll(targets)
+            for (addr in dests) {
                 try { s.send(DatagramPacket(data, data.size, addr, PORT)) } catch (_: Exception) {}
             }
         }
     }
 
-    private fun sendControl(obj: JSONObject) = send(packet(TYPE_CONTROL, obj.toString().toByteArray()))
+    private fun sendControl(obj: JSONObject, discover: Boolean = false) =
+        send(packet(TYPE_CONTROL, obj.toString().toByteArray()), discover)
 
     private fun sendHello() {
-        sendControl(JSONObject().put("t", "channel").put("c", channel).put("s", startedAt))
+        sendControl(JSONObject().put("t", "channel").put("c", channel).put("s", startedAt), true)
     }
 
     private fun receiveLoop() {
@@ -254,14 +264,14 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
             try {
                 val dp = DatagramPacket(buf, buf.size)
                 s.receive(dp)
-                handle(buf.copyOf(dp.length))
+                handle(buf.copyOf(dp.length), dp.address)
             } catch (_: Exception) {
                 if (!running) break
             }
         }
     }
 
-    private fun handle(b: ByteArray) {
+    private fun handle(b: ByteArray, packetSource: InetAddress?) {
         if (b.size < 4 || b[0] != 0xA1.toByte()) return
         val nameLen = b[2].toInt() and 0xFF
         val bodyStart = 3 + nameLen
@@ -272,6 +282,7 @@ class IntercomEngine(private val context: Context, private val onChange: () -> U
         val now = SystemClock.elapsedRealtime()
         val peer = peerMap.getOrPut(from) { Peer(from, channel, Double.MAX_VALUE, now) }
         peer.lastSeen = now
+        peer.addr = packetSource
 
         when (b[1]) {
             TYPE_AUDIO -> {

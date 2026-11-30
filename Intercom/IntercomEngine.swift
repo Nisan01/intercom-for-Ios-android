@@ -570,7 +570,7 @@ final class IntercomEngine: NSObject, ObservableObject {
         // UDP has no connection state: announce ourselves every second and drop
         // peers that have gone quiet for 5 s.
         if tickCount % 4 == 0 {
-            lan.sendControl(["t": "channel", "c": channel, "s": radioStartedAt])
+            lan.sendControl(["t": "channel", "c": channel, "s": radioStartedAt], discover: true)
             let stale = lanSeen.filter { now - $0.value > 5 }.keys
             if !stale.isEmpty {
                 for name in stale {
