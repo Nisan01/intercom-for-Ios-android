@@ -1,7 +1,17 @@
+
 name: Build unsigned IPA
+
+run-name: Build Intercom ${{ github.event.inputs.version || format('Build {0}', github.run_number) }}
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Enter app version (e.g. 1.0.0)'
+        required: false
+        default: ''
+        type: string
+
   push:
     branches: [main, master]
 
@@ -10,6 +20,7 @@ jobs:
     name: Build Intercom.ipa
     runs-on: macos-latest
     timeout-minutes: 20
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,12 +30,12 @@ jobs:
 
       - name: Build unsigned IPA
         run: |
-          chmod +x build_ipa.sh
-          ./build_ipa.sh
+          chmod +x ios/scripts/build_ipa.sh
+          ./ios/scripts/build_ipa.sh
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Intercom-unsigned-ipa
+          name: Intercom-ios-ipa-${{ github.event.inputs.version || format('build-{0}', github.run_number) }}
           path: build/*.ipa
           if-no-files-found: error

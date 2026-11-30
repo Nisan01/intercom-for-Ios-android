@@ -1,7 +1,17 @@
+
 name: Build Android APK
+
+run-name: Build Intercom Android ${{ github.event.inputs.version || format('Build {0}', github.run_number) }}
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Enter app version (e.g. 1.0.0)'
+        required: false
+        default: ''
+        type: string
+
   push:
     branches: [main, master]
     paths:
@@ -13,6 +23,7 @@ jobs:
     name: Build Intercom.apk
     runs-on: ubuntu-latest
     timeout-minutes: 20
+
     steps:
       - uses: actions/checkout@v4
 
@@ -29,8 +40,9 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --no-daemon
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
-          name: Intercom-android-apk
+          name: Intercom-android-apk-${{ github.event.inputs.version || format('build-{0}', github.run_number) }}
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
