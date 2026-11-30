@@ -5,7 +5,7 @@
 #
 set -euo pipefail
 
-PROJECT="Intercom.xcodeproj"
+PROJECT="ios/Intercom.xcodeproj"
 SCHEME="Intercom"
 CONFIG="Release"
 BUILD_DIR="build"

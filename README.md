@@ -165,8 +165,8 @@ An `.ipa` is a standard archive containing `Payload/Intercom.app`. It must be **
 
 #### Option A — GitHub Actions *(No Mac Required)*
 1. Open the [**Build unsigned IPA**](https://github.com/Nisan01/intercom-for-Ios/actions/workflows/build-ipa.yml) workflow.
-2. Click **Run workflow** (optionally enter a version string).
-3. Download the **`Intercom-build-*`** artifact when it finishes.
+2. Click **Run workflow** and optionally enter an app version (e.g. `1.0.0`).
+3. Download the **`Intercom-ios-ipa-<version>`** artifact (or **`Intercom-ios-ipa-build-<run>`** when triggered on push or left blank).
 
     </td>
     <td width="50%" valign="top">
@@ -208,8 +208,8 @@ Point your signer at the unsigned `.ipa`. With a free Apple ID, apps must be re-
 
 #### Option A — GitHub Actions *(One-Click)*
 1. Open the [**Build Android APK**](https://github.com/Nisan01/intercom-for-Ios/actions/workflows/build-apk.yml) workflow.
-2. Click **Run workflow** (or push changes under `android/`).
-3. Download **`Intercom-android-build-*`**, transfer to your phone, and install (allow *"Install unknown apps"*).
+2. Click **Run workflow** and optionally enter an app version (e.g. `1.0.0`) — or push changes under `android/`.
+3. Download **`Intercom-android-apk-<version>`** (or **`Intercom-android-apk-build-<run>`** on push/blank), transfer to your phone, and install (allow *"Install unknown apps"*).
 
     </td>
     <td width="50%" valign="top">
